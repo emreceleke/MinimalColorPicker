@@ -188,6 +188,46 @@ unsafe fn monitor(p: POINT) -> RECT {
     GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m);
     m.rcMonitor
 }
+fn covers_monitor(client: RECT, screen: RECT) -> bool {
+    screen.right > screen.left
+        && screen.bottom > screen.top
+        && client.left <= screen.left
+        && client.top <= screen.top
+        && client.right >= screen.right
+        && client.bottom >= screen.bottom
+}
+
+// Called only at shortcut time. Client bounds exclude invisible resize borders
+// and the title bar of a normally maximized window.
+unsafe fn foreground_fullscreen(own: HWND) -> bool {
+    let win = GetForegroundWindow();
+    if win.is_null()
+        || win == own
+        || win == GetShellWindow()
+        || win == GetDesktopWindow()
+        || IsIconic(win) != 0
+    {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let len = GetClassNameW(win, class.as_mut_ptr(), class.len() as i32);
+    if matches!(
+        String::from_utf16_lossy(&class[..len as usize]).as_str(),
+        "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    let mut client = zeroed();
+    if GetClientRect(win, &mut client) == 0 {
+        return false;
+    }
+    MapWindowPoints(win, null_mut(), &mut client as *mut RECT as *mut POINT, 2);
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+        && covers_monitor(client, info.rcMonitor)
+}
+
 unsafe fn menu(h: HWND) {
     let menu = CreatePopupMenu();
     let sub = CreatePopupMenu();
@@ -316,7 +356,7 @@ fn direction(k: u16) -> Option<(i32, i32)> {
         _ => None,
     }
 }
-fn average(pixels: impl Iterator<Item = u32>) -> String {
+fn average(pixels: impl Iterator<Item = u32>) -> u32 {
     let (mut r, mut g, mut b, mut n) = (0, 0, 0, 0);
     for c in pixels.filter(|c| *c != u32::MAX) {
         r += c & 255;
@@ -325,9 +365,33 @@ fn average(pixels: impl Iterator<Item = u32>) -> String {
         n += 1;
     }
     let n = n.max(1);
-    format!("#{:02X}{:02X}{:02X}", r / n, g / n, b / n)
+    (r / n) | ((g / n) << 8) | ((b / n) << 16)
 }
-unsafe fn color(f: Frame, p: POINT) -> String {
+fn hex(c: u32) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        c & 255,
+        (c >> 8) & 255,
+        (c >> 16) & 255
+    )
+}
+fn ink(c: u32) -> u32 {
+    let linear = |v: u32| {
+        let x = (v & 255) as f64 / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(c) + 0.7152 * linear(c >> 8) + 0.0722 * linear(c >> 16);
+    if luminance > 0.17912878 {
+        0
+    } else {
+        0xffffff
+    }
+}
+unsafe fn color(f: Frame, p: POINT) -> u32 {
     let r = SIZE.get() / 2;
     average(
         (-r..=r)
@@ -355,7 +419,7 @@ unsafe fn copy(h: HWND, s: &str) -> bool {
 }
 unsafe fn choose(h: HWND, f: Frame) {
     let p = cursor();
-    let s = color(f, p);
+    let s = hex(color(f, p));
     dismiss(h);
     if !copy(h, &s) {
         warn(h, "Panoya kopyalanamadı.");
@@ -451,9 +515,14 @@ unsafe fn paint(h: HWND) {
                 brush,
             );
         }
+        let sample = color(f, p);
+        let strip = rect(left + 1, top + 147, left + 149, top + 181);
+        SetDCBrushColor(dc, sample);
+        FillRect(dc, &strip, GetStockObject(DC_BRUSH));
+        SetTextColor(dc, ink(sample));
         text(
-            &format!("{}   {}×{}", color(f, p), SIZE.get(), SIZE.get()),
-            rect(left, top + 147, left + 150, top + 182),
+            &format!("{}   {}×{}", hex(sample), SIZE.get(), SIZE.get()),
+            strip,
         );
         FrameRect(dc, &rect(left, top, left + 150, top + 182), white);
         FrameRect(dc, &rect(x - 3, y - 3, x + 4, y + 4), black);
@@ -496,7 +565,11 @@ unsafe extern "system" fn window(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             WM_RBUTTONUP => menu(h),
             _ => (),
         },
-        WM_HOTKEY if w as i32 == ID.get() => start(h),
+        WM_HOTKEY if w as i32 == ID.get() => {
+            if !foreground_fullscreen(h) {
+                start(h)
+            }
+        }
         WM_SETCURSOR if FRAME.get().is_some() => {
             SetCursor(null_mut());
             return 1;
@@ -579,17 +652,26 @@ fn main() {
         SIZE.set(n);
         let instance = GetModuleHandleW(null());
         let name = wide("MinimalColorPickerRust");
-        let bytes = include_bytes!("../logo.ico");
-        let offset = u32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
-        let icon = CreateIconFromResourceEx(
-            bytes[offset..].as_ptr(),
-            (bytes.len() - offset) as u32,
-            1,
-            0x30000,
+        // Prefer the multi-resolution group added by icon.py. A plain cargo
+        // build can still use the embedded PNG from the ICO directory.
+        let mut icon = LoadImageW(
+            instance,
+            1usize as *const u16,
+            IMAGE_ICON,
             32,
             32,
-            0,
+            LR_DEFAULTCOLOR,
         );
+        if icon.is_null() {
+            let data = include_bytes!("../logo.ico");
+            let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+            if let Some(entry) = data[6..].chunks_exact(16).take(count).find(|e| e[0] == 32) {
+                let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+                let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+                icon =
+                    CreateIconFromResourceEx(data[offset..].as_ptr(), len, 1, 0x30000, 32, 32, 0);
+            }
+        }
         ICON.set(if icon.is_null() {
             LoadIconW(null_mut(), IDI_APPLICATION)
         } else {
@@ -636,6 +718,38 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn fullscreen_bounds() {
+        let screen = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert!(covers_monitor(screen, screen));
+        assert!(covers_monitor(
+            RECT {
+                right: 1920,
+                ..screen
+            },
+            screen
+        ));
+        assert!(!covers_monitor(RECT { top: 30, ..screen }, screen));
+        assert!(!covers_monitor(
+            RECT {
+                bottom: 1040,
+                ..screen
+            },
+            screen
+        ));
+        assert!(!covers_monitor(
+            RECT {
+                left: -1919,
+                ..screen
+            },
+            screen
+        ));
+    }
+    #[test]
     fn config_round_trip() {
         assert_eq!(parse("3 80 15"), ((3, 80), 15));
         assert_eq!(parse("0 10 4"), (DEFAULT, 1));
@@ -652,8 +766,18 @@ mod tests {
         assert_eq!(direction(VK_ESCAPE), None);
     }
     #[test]
+    fn contrast() {
+        assert_eq!(ink(0xe7e7e7), 0);
+        assert_eq!(ink(0xff0000), 0xffffff);
+        assert_eq!(ink(0x00ff00), 0);
+        assert_eq!(ink(0x101010), 0xffffff);
+    }
+    #[test]
     fn colors() {
-        assert_eq!(average([0x332211].into_iter()), "#112233");
-        assert_eq!(average([0xff, 0xff0000, u32::MAX].into_iter()), "#7F007F");
+        assert_eq!(hex(average([0x332211].into_iter())), "#112233");
+        assert_eq!(
+            hex(average([0xff, 0xff0000, u32::MAX].into_iter())),
+            "#7F007F"
+        );
     }
 }

@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=emreceleke.MinimalColorPicker
 AppName=Minimal Color Picker
-AppVersion=2.0.0
+AppVersion=2.1.1
 AppPublisher=emreceleke
 AppPublisherURL=https://github.com/emreceleke/MinimalColorPicker
 DefaultDirName={localappdata}\Programs\MinimalColorPicker
